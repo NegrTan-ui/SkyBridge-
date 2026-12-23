@@ -1,0 +1,13 @@
+name: Build GBA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+      - run: sh build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skybridge
+          path: skybridge.gba

@@ -1,7 +1,8 @@
 /* SKY BRIDGE RUNNER - бесконечный раннер для Game Boy Advance.
  * Управление: ВЛЕВО/ВПРАВО - полоса, A или ВВЕРХ - прыжок,
  * B или ВНИЗ - подкат, START - старт / пауза / заново,
- * SELECT - звук вкл/выкл. Синий бонус - щит от одного удара. */
+ * SELECT - звук вкл/выкл.
+ * В меню: A - достижения, B - назад. B после проигрыша - меню. Синий бонус - щит от одного удара. */
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -86,6 +87,56 @@ static void text(int x, int y, const char *t, int s, int c) {
     for (; *t; t++, x += 4*s)
         if (*t >= 'A' && *t <= 'Z') glyph(x, y, letters[*t - 'A'], s, c);
 }
+/* кириллица А..Я, по 7 строк на букву */
+static const u8 cyr[32][7] = {
+    {14,17,17,31,17,17,17},
+    {31,16,16,30,17,17,30},
+    {30,17,17,30,17,17,30},
+    {31,16,16,16,16,16,16},
+    {6,10,10,10,10,31,17},
+    {31,16,16,30,16,16,31},
+    {21,21,14,4,14,21,21},
+    {14,17,1,6,1,17,14},
+    {17,17,19,21,25,17,17},
+    {10,4,17,19,21,25,17},
+    {17,18,20,24,20,18,17},
+    {7,9,9,9,9,9,17},
+    {17,27,21,21,17,17,17},
+    {17,17,17,31,17,17,17},
+    {14,17,17,17,17,17,14},
+    {31,17,17,17,17,17,17},
+    {30,17,17,30,16,16,16},
+    {14,17,16,16,16,17,14},
+    {31,4,4,4,4,4,4},
+    {17,17,17,15,1,17,14},
+    {4,14,21,21,21,14,4},
+    {17,17,10,4,10,17,17},
+    {18,18,18,18,18,31,1},
+    {17,17,17,15,1,1,1},
+    {21,21,21,21,21,21,31},
+    {21,21,21,21,21,31,1},
+    {24,8,8,14,9,9,14},
+    {17,17,17,29,19,19,29},
+    {16,16,16,30,17,17,30},
+    {14,17,1,7,1,17,14},
+    {18,21,21,29,21,21,18},
+    {15,17,17,15,5,9,17} };
+static void rus(int x, int y, const char *t, int s, int c) {
+    while (*t) {
+        const u8 *u = (const u8*)t;
+        if (u[0] == 0xD0 && u[1] >= 0x90 && u[1] <= 0xAF) {
+            for (int r = 0; r < 7; r++)
+                for (int k = 0; k < 5; k++)
+                    if (cyr[u[1] - 0x90][r] & (16 >> k)) rect(x + k*s, y + r*s, s, s, c);
+            t += 2;
+        } else {
+            if (*t == '-') rect(x + s, y + 3*s, 3*s, s, c);
+            else if (*t >= 'A' && *t <= 'Z') glyph(x, y + s, letters[*t - 'A'], s, c);
+            t++;
+        }
+        x += 6*s;
+    }
+}
 static void number(int right, int y, u32 v, int c) {
     do { glyph(right - 6, y, digits[v % 10], 2, c); right -= 8; v /= 10; } while (v);
 }
@@ -103,7 +154,7 @@ typedef struct { int z, lane, type, coin, gift; } Obj;
 static Obj obj[COUNT];
 static u32 seed = 1, frame, score, coins, best;
 static int lane, px, jump, vy, slide, speed, dist;
-static int shield, safe, muted;
+static int shield, safe, muted, popup, popup_id;
 
 /* ---------- звук: 4 канала PSG ---------- */
 /* канал 1 - эффекты, канал 2 - мелодия, канал 4 - шум */
@@ -168,7 +219,7 @@ static void reset(void) {
     for (int i = 0; i < COUNT; i++) spawn(&obj[i], 360 + i * GAP);
     lane = px = jump = vy = slide = dist = 0;
     score = coins = 0;
-    shield = safe = step_i = 0;
+    shield = safe = step_i = popup = 0;
     speed = 4;
 }
 
@@ -195,7 +246,7 @@ static void background(void) {
     for (int i = 0; i < 30; i++) rect((i*53) % 240, (i*29) % 34, 1, 1, STAR);
     for (int y = -9; y <= 9; y++)
         for (int x = -9; x <= 9; x++)
-            if (x*x + y*y <= 81) span(200 + x, 201 + x, 18 + y, MOON);
+            if (x*x + y*y <= 81) span(24 + x, 25 + x, 30 + y, MOON);
     for (int i = 0; i < 16; i++)
         rect(i*15, HORIZON + 8 - heights[i], 13, heights[i], CITY);
 }
@@ -288,6 +339,85 @@ static void fox(void) {
     rect(x - 2, y - 5, 4, 4, WHITE);
 }
 
+/* ---------- достижения за дистанцию ---------- */
+#define ACH 5
+static const u16 goal[ACH] = { 1000, 2500, 5000, 7500, 10000 };
+static const char *const title[ACH] = {
+    "ПЕРВЫЕ ШАГИ", "БЫСТРЫЕ ЛАПЫ", "НОЧНОЙ БЕГУН", "ХОЗЯИН МОСТА", "ЛЕГЕНДА НЕБА" };
+static u32 got;                 /* битовая маска открытых */
+
+static void save_ach(void) { SRAM[6] = 'A'; SRAM[7] = got; }
+static void load_ach(void) { got = SRAM[6] == 'A' ? SRAM[7] & 31 : 0; }
+static void check_ach(void) {
+    for (int i = 0; i < ACH; i++)
+        if (!(got & (1 << i)) && dist / 16 >= goal[i]) {
+            got |= 1 << i;
+            popup = 150;
+            popup_id = i;
+            save_ach();
+        }
+    if (popup) {                /* короткая фанфара и плашка */
+        if (popup == 150) sfx(1798, 0x08, 13, 3);
+        if (popup == 141) sfx(1849, 0x08, 13, 3);
+        if (popup == 132) sfx(1886, 0x08, 14, 5);
+        popup--;
+    }
+}
+static void popup_draw(void) {
+    if (!popup) return;
+    rect(40, 22, 160, 28, GOLD);
+    rect(42, 24, 156, 24, BLACK);
+    rus(69, 27, "ДОСТИЖЕНИЕ", 1, WHITE);
+    number(175, 25, goal[popup_id], GOLD);
+    rus(54, 38, title[popup_id], 1, GOLD);
+}
+static void ach_screen(void) {
+    rect(12, 8, 216, 144, BLACK);
+    rus(61, 14, "ДОСТИЖЕНИЯ", 2, GOLD);
+    for (int i = 0; i < ACH; i++) {
+        int y = 40 + i * 19, open = (got >> i) & 1;
+        rect(20, y, 7, 7, open ? GOLD : CRATED);
+        rus(34, y, title[i], 1, open ? WHITE : DECK);
+        number(218, y - 1, goal[i], open ? GOLD : DECK);
+    }
+    rus(87, 140, "B - НАЗАД", 1, WHITE);
+}
+
+/* ---------- главное меню: большой лис лицом к игроку ---------- */
+static void menu_screen(void) {
+    int b = (frame >> 4) & 1;              /* лис "дышит" */
+    int y = 52 + b;
+    rect(138, y + 46, 30, 14, FOX);        /* хвост */
+    rect(160, y + 34, 16, 20, FOX);
+    rect(162, y + 28, 12, 8, WHITE);
+    rect(101, y + 40, 38, 30 - b, FOX);    /* тело */
+    rect(110, y + 44, 20, 22, WHITE);
+    rect(102, 119, 13, 8, FOXD);           /* лапы */
+    rect(125, 119, 13, 8, FOXD);
+    for (int i = 0; i < 14; i++) {         /* уши */
+        span(94 - i/6, 98 + i, y - 10 + i, i < 6 ? FOXD : FOX);
+        span(142 - i, 147 + i/6, y - 10 + i, i < 6 ? FOXD : FOX);
+    }
+    rect(94, y + 3, 52, 26, FOX);          /* голова */
+    rect(100, y + 29, 40, 6, FOX);
+    rect(96, y + 22, 14, 11, WHITE);       /* щёки и нос */
+    rect(130, y + 22, 14, 11, WHITE);
+    rect(108, y + 25, 24, 12, WHITE);
+    rect(116, y + 24, 8, 5, BLACK);
+    rect(105, y + 13, 7, 8, BLACK);        /* глаза */
+    rect(128, y + 13, 7, 8, BLACK);
+    rect(106, y + 14, 2, 3, WHITE);
+    rect(129, y + 14, 2, 3, WHITE);
+    rect(98, y + 36, 44, 8, SCARF);        /* шарф */
+    rect(86, y + 38 + b*2, 14, 7, SCARF);
+    rect(74, y + 41 - b*2, 14, 7, SCARF);
+
+    text(42, 6, "SKY BRIDGE", 4, WHITE);
+    text(96, 30, "RUNNER", 2, GOLD);
+    rus(78, 130, "A - ДОСТИЖЕНИЯ", 1, GOLD);
+    if ((frame >> 4) % 3) rus(13, 142, "НАЖМИ КНОПКУ СТАРТ", 2, WHITE);
+}
+
 /* ---------- логика: возвращает 1 при столкновении ---------- */
 static int update(u16 hit) {
     if ((hit & KLEFT)  && lane > -1) { lane--; noise(5, 1, 0x32); }
@@ -347,13 +477,14 @@ static void save_best(void) {
 }
 
 int main(void) {
-    enum { TITLE, PLAY, PAUSE, OVER } state = TITLE;
+    enum { TITLE, PLAY, PAUSE, OVER, LIST } state = TITLE;
     u16 prev = 0;
     for (int i = 0; i < 16; i++) PALETTE[i] = colors[i];
     REG_DISPCNT = 4 | (1 << 10);
     init_rows();
     sound_init();
     load_best();
+    load_ach();
     reset();
 
     for (;;) {
@@ -368,46 +499,63 @@ int main(void) {
 
         if (state == PLAY) {
             if (hit & KSTART) state = PAUSE;
-            else if (update(hit)) {
-                state = OVER;
-                if (score > best) { best = score; save_best(); }
+            else {
+                int crash = update(hit);
+                check_ach();
+                if (crash) {
+                    state = OVER;
+                    popup = 0;
+                    if (score > best) { best = score; save_best(); }
+                }
             }
+        } else if (state == LIST) {
+            if (hit & (KB|KSTART)) state = TITLE;
         } else if (hit & KSTART) {
             if (state == PAUSE) state = PLAY;
             else { seed ^= frame * 2654435761u; reset(); state = PLAY; }
+        } else if (state == TITLE && (hit & KA)) {
+            state = LIST;
+        } else if (state == OVER && (hit & KB)) {
+            reset();
+            state = TITLE;
         }
 
         music(state == PLAY);
         theme();
         background();
         bridge();
-        /* сначала дальние объекты, затем лис, затем то, что ближе него */
-        int order[COUNT];
-        for (int i = 0; i < COUNT; i++) {
-            int j = i;
-            while (j > 0 && obj[order[j-1]].z < obj[i].z) { order[j] = order[j-1]; j--; }
-            order[j] = i;
-        }
-        int drawn = 0;
-        for (int i = 0; i < COUNT; i++) {
-            if (!drawn && obj[order[i]].z <= NEAR) { fox(); drawn = 1; }
-            object(&obj[order[i]]);
-        }
-        if (!drawn) fox();
-
-        number(236, 4, score, WHITE);
-        text(4, 4, "BEST", 2, GOLD);
-        number(84, 4, best, GOLD);
-
         if (state == TITLE) {
-            text(50, 52, "SKY BRIDGE", 4, WHITE);
-            text(92, 76, "RUNNER", 2, GOLD);
-            text(76, 148, "PRESS START", 2, WHITE);
-        } else if (state == PAUSE) {
-            text(80, 60, "PAUSE", 4, WHITE);
-        } else if (state == OVER) {
-            text(50, 56, "GAME OVER", 4, WHITE);
-            text(76, 148, "PRESS START", 2, WHITE);
+            menu_screen();
+        } else if (state == LIST) {
+            ach_screen();
+        } else {
+            /* сначала дальние объекты, затем лис, затем то, что ближе него */
+            int order[COUNT];
+            for (int i = 0; i < COUNT; i++) {
+                int j = i;
+                while (j > 0 && obj[order[j-1]].z < obj[i].z) { order[j] = order[j-1]; j--; }
+                order[j] = i;
+            }
+            int drawn = 0;
+            for (int i = 0; i < COUNT; i++) {
+                if (!drawn && obj[order[i]].z <= NEAR) { fox(); drawn = 1; }
+                object(&obj[order[i]]);
+            }
+            if (!drawn) fox();
+
+            number(236, 4, score, WHITE);
+            number(222, 17, dist / 16, GOLD);
+            rus(228, 18, "М", 1, GOLD);
+            text(4, 4, "BEST", 2, GOLD);
+            number(84, 4, best, GOLD);
+            popup_draw();
+            if (state == PAUSE) {
+                rus(91, 60, "ПАУЗА", 2, WHITE);
+            } else if (state == OVER) {
+                text(50, 56, "GAME OVER", 4, WHITE);
+                rus(13, 130, "СТАРТ - ЕЩЕ РАЗ", 1, WHITE);
+                rus(161, 130, "B - МЕНЮ", 1, WHITE);
+            }
         }
         flip();
     }
